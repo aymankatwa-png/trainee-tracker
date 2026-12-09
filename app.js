@@ -436,6 +436,12 @@ function renderManager(C) {
 
 function renderChapters(C) {
   var el = $('#chapters'); if (!el) return;
+  /* a background sync re-renders this list: keep whatever the trainee is typing
+     (open 📎 boxes, their text, the cursor) and don't fade revealed cards out again */
+  var keep = {}, shown = {}, act = document.activeElement, actId = act && el.contains(act) && act.getAttribute('data-linkin'), selS = null, selE = null;
+  el.querySelectorAll('.t-sub.on').forEach(function (b) { var i = b.querySelector('input'); keep[b.id] = i ? i.value : ''; });
+  el.querySelectorAll('.ch.in').forEach(function (n) { shown[n.id] = 1; });
+  if (actId) { try { selS = act.selectionStart; selE = act.selectionEnd; } catch (e) {} }
   el.innerHTML = C.secs.map(function (x, i) {
     var sec = x.sec, cur = !C.allDone && i === C.currentIdx;
     var open = S.open[sec.id] !== undefined ? S.open[sec.id] : cur;
@@ -454,7 +460,7 @@ function renderChapters(C) {
       var sub = '';
       if (t.sub && S.role === 'trainee' && st !== 'done') {
         sub = '<button class="t-attach" data-attach="' + t.id + '">📎 ' + (link ? 'تعديل الرابط' : 'إرفاق رابط العمل') + '</button>' +
-          '<div class="t-sub" id="sub-' + t.id + '"><input type="url" dir="ltr" placeholder="https://docs.google.com/…" data-linkin="' + t.id + '" value="' + esc(link || '') + '">' +
+          '<div class="t-sub" id="sub-' + t.id + '"><input type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" dir="ltr" placeholder="https://docs.google.com/…" data-linkin="' + t.id + '" value="' + esc(link || '') + '">' +
           '<button class="btn btn-navy btn-xs" data-linksave="' + t.id + '">حفظ الرابط</button></div>';
       }
       return '<div class="task k-' + t.k + (t.m ? ' m' : '') + ' ' + st + (S.justDone[t.id] ? ' just' : '') + '">' + pageIcon(st) +
@@ -465,7 +471,7 @@ function renderChapters(C) {
         '</div>' + sub + '</div>' +
         '<div class="t-act"><span class="stamp st-' + st + '">' + (st === 'done' ? 'معتمد' : st === 'pending' ? 'قيد المراجعة' : 'لم يبدأ') + '</span>' + acts + '</div></div>';
     }).join('');
-    return '<article class="ch rv' + (x.complete ? ' done' : '') + (cur ? ' current' : '') + (open ? ' open' : '') + '" id="sec-' + sec.id + '">' +
+    return '<article class="ch rv' + (shown['sec-' + sec.id] ? ' in' : '') + (x.complete ? ' done' : '') + (cur ? ' current' : '') + (open ? ' open' : '') + '" id="sec-' + sec.id + '">' +
       '<header class="ch-head" data-toggle="' + sec.id + '">' +
         '<div class="ch-num"><div><small>' + (sec.pre ? 'البداية' : 'القسم') + '</small><b>' + (sec.pre ? '0' : sec.n) + '</b></div></div>' +
         '<div class="ch-titles"><div class="ch-en">' + esc(sec.en) + '</div><h3>' + esc(sec.name) + '</h3><div class="ch-meta">' + wk + (dates ? ' · ' + dates : '') + '</div></div>' +
@@ -473,6 +479,15 @@ function renderChapters(C) {
         '<button class="ch-toggle" aria-label="فتح أو طي القسم">⌄</button>' +
       '</header><div class="ch-body"><div class="ch-inner"><p class="ch-desc">' + esc(sec.desc) + '</p><div class="tasks">' + tasks + '</div></div></div></article>';
   }).join('');
+
+  Object.keys(keep).forEach(function (id) {
+    var b = document.getElementById(id); if (!b) return;
+    b.classList.add('on'); var i = b.querySelector('input'); if (i) i.value = keep[id];
+  });
+  if (actId) {
+    var ni = el.querySelector('[data-linkin="' + actId + '"]');
+    if (ni) { try { ni.focus({ preventScroll: true }); } catch (e) { ni.focus(); } try { if (selS != null) ni.setSelectionRange(selS, selE); } catch (e) {} }
+  }
 
   el.querySelectorAll('[data-toggle]').forEach(function (h) {
     h.addEventListener('click', function () {
@@ -488,6 +503,8 @@ function renderChapters(C) {
     b.addEventListener('click', function () {
       var id = b.getAttribute('data-linksave'), inp = el.querySelector('[data-linkin="' + id + '"]'), u = safeUrl(inp && inp.value);
       if (inp && inp.value && !u) { toast('الرابط يجب أن يبدأ بـ https://'); return; }
+      var box = document.getElementById('sub-' + id); if (box) box.classList.remove('on');
+      if (inp) inp.blur();
       setLink(id, u); toast(u ? 'حُفظ الرابط 📎 — سيراه المشرف' : 'حُذف الرابط');
     });
   });
@@ -562,33 +579,46 @@ function buildDrafts() {
     c += '<span class="dl" style="--sh:' + sh + 'px;--op:1">' + cc.join('<i class="sep">·</i>') + '</span>';
   }
   rough.innerHTML = r; clean.innerHTML = c;
-  var drafts = document.querySelector('.drafts');
-  var lens = document.createElement('div'); lens.className = 'lens'; drafts.appendChild(lens);
-  /* the rough draft is hidden exactly where the clean copy shows through */
-  rough.style.webkitMaskImage = rough.style.maskImage = 'radial-gradient(circle var(--rr) at var(--mx) var(--my), transparent 0, transparent 45%, #000 100%)';
 
-  var hero = $('#hero'), mx = 0, my = 0, tx = 0, ty = 0, hovering = false, t0 = performance.now(), visible = true;
+  /* The lens is a small round window that slides over the rough drafts and shows the
+     clean copy through it. Only two transforms change per frame, so the browser moves
+     composited layers instead of re-masking and repainting the whole header — this
+     used to freeze Safari / Retina MacBooks and make typing lag. */
+  var drafts = document.querySelector('.drafts'), R = 150;
+  var lens = document.createElement('div'); lens.className = 'lens';
+  var view = document.createElement('div'); view.className = 'lens-view';
+  var page = document.createElement('div'); page.className = 'lens-page';
+  page.appendChild(clean); view.appendChild(page); lens.appendChild(view); drafts.appendChild(lens);
+
+  var hero = $('#hero'), W = 0, H = 0, mx = 0, my = 0, tx = 0, ty = 0, hovering = false, t0 = performance.now(), visible = true, raf = 0;
   var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  function place(x, y) { drafts.style.setProperty('--mx', x.toFixed(1) + 'px'); drafts.style.setProperty('--my', y.toFixed(1) + 'px'); }
+  function size() { var b = drafts.getBoundingClientRect(); W = b.width; H = b.height; page.style.width = W + 'px'; page.style.height = H + 'px'; }
+  function place(x, y) {
+    var lx = (x - R).toFixed(1), ly = (y - R).toFixed(1);
+    lens.style.transform = 'translate3d(' + lx + 'px,' + ly + 'px,0)';
+    page.style.transform = 'translate3d(' + (-lx) + 'px,' + (-ly) + 'px,0)';
+  }
+  function wander(now) { var k = (now - t0) / 1000; tx = W * (0.38 + 0.3 * Math.sin(k * 0.21)); ty = H * (0.5 + 0.34 * Math.sin(k * 0.33 + 1.2)); }
+  function loop(now) {
+    raf = 0;
+    if (!visible || document.hidden) return;          /* sleep while the header is off screen */
+    if (!hovering) wander(now);
+    var dx = tx - mx, dy = ty - my;
+    if (Math.abs(dx) > 0.3 || Math.abs(dy) > 0.3) { mx += dx * 0.14; my += dy * 0.14; place(mx, my); }
+    raf = requestAnimationFrame(loop);
+  }
+  function wake() { if (!raf && !reduce) raf = requestAnimationFrame(loop); }
+
+  size(); addEventListener('resize', size);
+  wander(t0); mx = tx; my = ty; place(mx, my); hero.classList.add('lensing');
+  if (reduce) return;                                   /* reduced motion: a still lens */
   hero.addEventListener('pointermove', function (e) {
-    var b = drafts.getBoundingClientRect(); tx = e.clientX - b.left; ty = e.clientY - b.top;
-    if (!hovering) { mx = tx; my = ty; } hovering = true; hero.classList.add('lensing');
+    var b = drafts.getBoundingClientRect(); tx = e.clientX - b.left; ty = e.clientY - b.top; hovering = true; wake();
   });
   hero.addEventListener('pointerleave', function () { hovering = false; });
-  if ('IntersectionObserver' in window) new IntersectionObserver(function (en) { visible = en[0].isIntersecting; }).observe(hero);
-  (function loop(now) {
-    if (visible && !document.hidden) {
-      var b = drafts.getBoundingClientRect();
-      if (!hovering) { /* the lens wanders by itself, slowly, over the drafts */
-        var k = (now - t0) / 1000;
-        tx = b.width * (0.38 + 0.3 * Math.sin(k * 0.21)); ty = b.height * (0.5 + 0.34 * Math.sin(k * 0.33 + 1.2));
-        hero.classList.add('lensing');
-      }
-      mx += (tx - mx) * (reduce ? 1 : 0.14); my += (ty - my) * (reduce ? 1 : 0.14);
-      place(mx, my);
-    }
-    requestAnimationFrame(loop);
-  })(t0);
+  document.addEventListener('visibilitychange', wake);
+  if ('IntersectionObserver' in window) new IntersectionObserver(function (en) { visible = en[0].isIntersecting; wake(); }).observe(hero);
+  wake();
 }
 
 /* the headline edits itself: draft words get struck through until the right one stays */
